@@ -109,18 +109,23 @@ public class ChargeNotificationService extends Service {
 
         boolean isGame = "GAME".equalsIgnoreCase(mode);
         boolean isFull = "FULL".equalsIgnoreCase(mode);
+        boolean isOverheat = "OVERHEAT".equalsIgnoreCase(mode);
         boolean isSwitchGame = "SWITCHING_GAME".equalsIgnoreCase(mode);
         boolean isSwitchNormal = "SWITCHING_NORMAL".equalsIgnoreCase(mode);
 
         if (isGame) {
             title = "Bypass Active" + (appName != null && !appName.isEmpty() ? " — " + appName : "");
             subTitle = "Hyper Charging+🎮";
-            String timeStr = formatTime(remaining);
-            contentText = battery + "%  •  " + temp + "°C" + (!timeStr.isEmpty() ? "  •  ⏱️ " + timeStr : "");
+            String timeStr = formatDuration(remaining);
+            contentText = battery + "%  •  " + temp + "°C" + (!timeStr.isEmpty() ? "  •  ⏱️ Bypass limit: " + timeStr : "");
         } else if (isFull) {
             title = "Battery Full — Charging Stopped";
             subTitle = "Hyper Charging+⚡";
             contentText = battery + "%  •  " + temp + "°C  •  🔋 Full";
+        } else if (isOverheat) {
+            title = "Charging Paused — High Temp";
+            subTitle = "Hyper Charging+🌡️";
+            contentText = battery + "%  •  " + temp + "°C  •  Cooling down";
         } else if (isSwitchGame) {
             title = "Activating Bypass Charging⚡";
             subTitle = "Hyper Charging+⚡";
@@ -169,13 +174,18 @@ public class ChargeNotificationService extends Service {
     }
 
     private String formatTime(int minutes) {
+        String dur = formatDuration(minutes);
+        return dur.isEmpty() ? "" : dur + " left";
+    }
+
+    private String formatDuration(int minutes) {
         if (minutes <= 0) return "";
         int h = minutes / 60;
         int m = minutes % 60;
         if (h > 0) {
-            return h + "h " + m + "m left";
+            return h + "h " + m + "m";
         } else {
-            return m + "m left";
+            return m + "m";
         }
     }
 

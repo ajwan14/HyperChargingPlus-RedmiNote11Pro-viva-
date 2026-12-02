@@ -2,6 +2,26 @@
 
 ---
 
+## Hyper Charging+ v2.1.2-viva (Redmi Note 11 Pro 4G Edition)
+
+Pembaruan stabilitas, efisiensi CPU/IPC (zero-fork optimization), keamanan komponen APK, dan penyempurnaan UX notifikasi.
+
+### Perbaikan & Optimasi:
+- **Zero-Fork Optimization (`service.sh`)**:
+  - Probe node `sysfs` yang tersedia sekali saat startup (`EXISTING_CURRENT_NODES`, `EXISTING_THERMAL_NODES`, `EXISTING_ONLINE_NODES`, `EXISTING_CABLE_NODES`).
+  - Mengganti `cat` dengan shell builtin `read` serta `grep` daftar game dengan `case` builtin.
+- **Stabilitas & Keamanan Logika Charging**:
+  - Validasi silang `RECHARGE_THRESHOLD` vs `MAX_CHARGE_LIMIT` dan `RESTORE_TEMP` vs `MAX_TEMP_CUTOFF` untuk mencegah *micro-cycling*.
+  - Menyertakan `mtk-master-charger/online` dan `charger/online` pada sanity check arus negatif agar tidak terjadi *false-disconnect* saat bypass/full.
+  - Menegakkan batas aman `BYPASS_MAX_SECONDS` (4 jam) dan mengganti `sleep` desimal ke integer.
+  - Fallback log ke `/data/adb/hypercharge/hyper_charge.log` saat `/sdcard/Android` belum siap (FBE).
+- **Companion APK & Notifikasi**:
+  - Throttle pengiriman intent `am start-foreground-service` pada seluruh mode (`NORMAL`, `GAME`, `FULL`, `OVERHEAT`).
+  - Menambahkan mode notifikasi `OVERHEAT` dan memperjelas label timer Game Bypass (`Bypass limit: ...`).
+  - Mengamankan `CommandReceiver` dan `ChargeNotificationService` dengan `android:exported="false"`, serta menetralkan `BootReceiver` untuk mencegah notifikasi hantu saat modul di-disable.
+
+---
+
 ## Hyper Charging+ v2.1.1-viva (Redmi Note 11 Pro 4G Edition)
 
 Pembaruan penyempurnaan fitur auto-update in-app Magisk, pembersihan notifikasi saat cabut charger, serta kenaikan plafon termal 67W Turbo Charge.

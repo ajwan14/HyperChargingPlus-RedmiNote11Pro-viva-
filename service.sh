@@ -9,7 +9,12 @@
 MODDIR="${0%/*}"
 [ "$MODDIR" = "$0" ] || [ -z "$MODDIR" ] && MODDIR="/data/adb/modules/hypercharging"
 
-LOG_FILE="/sdcard/hyper_charge.log"
+if [ -d "/sdcard/Android" ]; then
+  LOG_FILE="/sdcard/hyper_charge.log"
+else
+  mkdir -p /data/adb/hypercharge 2>/dev/null
+  LOG_FILE="/data/adb/hypercharge/hyper_charge.log"
+fi
 MAX_LOG_SIZE=102400
 
 # Wait for Android boot completed
@@ -57,6 +62,16 @@ load_config() {
     _VAL=$(grep -E '^GAME_BYPASS_ENABLED=' "$CONFIG_FILE" | cut -d= -f2 | tr -d ' \r\n')
     [ -n "$_VAL" ] && GAME_BYPASS_ENABLED="$_VAL"
   fi
+
+  # Cross-validate thresholds to prevent micro-cycling or invalid thermal ranges
+  if [ "$RECHARGE_THRESHOLD" -ge "$MAX_CHARGE_LIMIT" ]; then
+    RECHARGE_THRESHOLD=$((MAX_CHARGE_LIMIT - 5))
+    [ "$RECHARGE_THRESHOLD" -lt 50 ] && RECHARGE_THRESHOLD=50
+  fi
+  if [ "$RESTORE_TEMP" -ge "$MAX_TEMP_CUTOFF" ]; then
+    RESTORE_TEMP=$((MAX_TEMP_CUTOFF - 20))
+    [ "$RESTORE_TEMP" -lt 380 ] && RESTORE_TEMP=380
+  fi
 }
 load_config
 
@@ -94,7 +109,9 @@ LAST_TEMP_C=0
 LAST_CUR_MA=0
 LAST_BROADCAST_TIME=0
 LAST_BROADCAST_MODE=""
+LAST_BROADCAST_APP=""
 BYPASS_START=0
+BYPASS_LIMIT_REACHED=0
 BYPASS_MAX_SECONDS=14400
 BYPASS_MIN_BATTERY=20
 CACHED_FG_PKG=""
@@ -104,14 +121,71 @@ HAS_APK=0
 
 [ -f "$MODDIR/game_list.sh" ] && . "$MODDIR/game_list.sh"
 [ -f "/data/adb/hypercharge/custom_games.txt" ] && GAME_PACKAGES="$GAME_PACKAGES $(cat /data/adb/hypercharge/custom_games.txt 2>/dev/null)"
+GAME_PACKAGES=" $(echo "$GAME_PACKAGES" | tr '\r\n\t' '   ') "
 
 get_uptime_sec() {
-  _UP=$(cat /proc/uptime 2>/dev/null)
+  _UP=""
+  [ -r /proc/uptime ] && IFS= read -r _UP < /proc/uptime 2>/dev/null
   echo "${_UP%%.*}"
 }
 
 write_node() { [ -e "$1" ] && echo "$2" > "$1" 2>/dev/null; }
-read_node()  { [ -f "$1" ] && cat "$1" 2>/dev/null; }
+read_node() {
+  _RN_VAL=""
+  if [ -r "$1" ]; then
+    IFS= read -r _RN_VAL < "$1" 2>/dev/null
+  fi
+  echo "$_RN_VAL"
+}
+
+# Probe existing sysfs nodes once at startup to avoid repeated stat/write overhead
+EXISTING_CURRENT_NODES=""
+for _N in \
+  /sys/class/power_supply/battery/current_max \
+  /sys/class/power_supply/battery/constant_charge_current_max \
+  /sys/class/power_supply/battery/batt_tune_fast_charge_current \
+  /sys/class/power_supply/battery/batt_tune_input_charge_current \
+  /sys/class/power_supply/main/current_max \
+  /sys/class/power_supply/main/constant_charge_current_max \
+  /sys/class/power_supply/usb/current_max \
+  /sys/class/power_supply/ac/current_max \
+  /sys/devices/platform/charger/fast_charge_current \
+  /sys/devices/platform/charger/input_current_limit \
+  /sys/devices/platform/charger/constant_charge_current
+do
+  [ -e "$_N" ] && EXISTING_CURRENT_NODES="$EXISTING_CURRENT_NODES $_N"
+done
+
+EXISTING_THERMAL_NODES=""
+for _N in \
+  /sys/class/power_supply/battery/thermal_charge_level \
+  /sys/class/power_supply/battery/thermal_input_current_limit \
+  /sys/class/power_supply/battery/charge_control_limit
+do
+  [ -e "$_N" ] && EXISTING_THERMAL_NODES="$EXISTING_THERMAL_NODES $_N"
+done
+
+EXISTING_ONLINE_NODES=""
+for _N in \
+  /sys/class/power_supply/usb/online \
+  /sys/class/power_supply/ac/online \
+  /sys/class/power_supply/charger/online \
+  /sys/class/power_supply/main/online \
+  /sys/class/power_supply/mtk-master-charger/online \
+  /sys/class/power_supply/usb/present
+do
+  [ -e "$_N" ] && EXISTING_ONLINE_NODES="$EXISTING_ONLINE_NODES $_N"
+done
+
+EXISTING_CABLE_NODES=""
+for _N in \
+  /sys/class/power_supply/usb/online \
+  /sys/class/power_supply/ac/online \
+  /sys/class/power_supply/mtk-master-charger/online \
+  /sys/class/power_supply/charger/online
+do
+  [ -e "$_N" ] && EXISTING_CABLE_NODES="$EXISTING_CABLE_NODES $_N"
+done
 
 read_node_fb() {
   for _N in "$@"; do
@@ -149,18 +223,9 @@ enable_mtk_fastcharge() {
 
 apply_current() {
   _TARGET="$1"
-  # Apply to battery & main nodes
-  write_node /sys/class/power_supply/battery/current_max "$_TARGET"
-  write_node /sys/class/power_supply/battery/constant_charge_current_max "$_TARGET"
-  write_node /sys/class/power_supply/battery/batt_tune_fast_charge_current "$_TARGET"
-  write_node /sys/class/power_supply/battery/batt_tune_input_charge_current "$_TARGET"
-  write_node /sys/class/power_supply/main/current_max "$_TARGET"
-  write_node /sys/class/power_supply/main/constant_charge_current_max "$_TARGET"
-  write_node /sys/class/power_supply/usb/current_max "$_TARGET"
-  write_node /sys/class/power_supply/ac/current_max "$_TARGET"
-  write_node /sys/devices/platform/charger/fast_charge_current "$_TARGET"
-  write_node /sys/devices/platform/charger/input_current_limit "$_TARGET"
-  write_node /sys/devices/platform/charger/constant_charge_current "$_TARGET"
+  for _CN in $EXISTING_CURRENT_NODES; do
+    echo "$_TARGET" > "$_CN" 2>/dev/null
+  done
 }
 
 stop_charging() {
@@ -215,6 +280,7 @@ stop_notification_service() {
   am stopservice --user 0 -n com.hypercharge.service/.ChargeNotificationService >/dev/null 2>&1
   am stopservice --user 0 -n com.hypercharge.service/.NotificationService >/dev/null 2>&1
   NOTIF_ACTIVE=0
+  LAST_BROADCAST_MODE="DISCONNECTED"
 }
 
 send_notification_update() {
@@ -237,6 +303,31 @@ send_notification_update() {
     --ei timeleft "${_TIME_LEFT:-0}" >/dev/null 2>&1
 
   NOTIF_ACTIVE=1
+}
+
+send_notification_throttled() {
+  _MODE="$1"
+  _TEMP_C="$2"
+  _BAT="$3"
+  _CUR_MA="$4"
+  _APP_NAME="${5:-}"
+  _REMAINING="${6:-0}"
+  _INTERVAL="${7:-4}"
+
+  _TIME_SINCE=$((NOW - LAST_BROADCAST_TIME))
+  if [ "$_MODE" != "$LAST_BROADCAST_MODE" ] || \
+     [ "$_BAT" != "$LAST_CAP" ] || \
+     [ "$_TEMP_C" != "$LAST_TEMP_C" ] || \
+     [ "$_APP_NAME" != "$LAST_BROADCAST_APP" ] || \
+     [ "$_TIME_SINCE" -ge "$_INTERVAL" ]; then
+    send_notification_update "$_MODE" "$_TEMP_C" "$_BAT" "$_CUR_MA" "$_APP_NAME" "$_REMAINING" "0"
+    LAST_CAP="$_BAT"
+    LAST_TEMP_C="$_TEMP_C"
+    LAST_CUR_MA="$_CUR_MA"
+    LAST_BROADCAST_APP="$_APP_NAME"
+    LAST_BROADCAST_TIME="$NOW"
+    LAST_BROADCAST_MODE="$_MODE"
+  fi
 }
 
 # ------------------------------------------------------------------------------
@@ -273,11 +364,12 @@ get_app_label() {
   echo "$_LABEL"
 }
 
-is_game_active() {
-  [ "$GAME_BYPASS_ENABLED" != "1" ] && return 1
-  _FG=$(get_foreground_pkg)
-  [ -z "$_FG" ] && return 1
-  echo "$GAME_PACKAGES" | grep -qx "$_FG"
+is_pkg_game() {
+  [ -z "$1" ] && return 1
+  case "$GAME_PACKAGES" in
+    *" $1 "*) return 0 ;;
+    *) return 1 ;;
+  esac
 }
 
 # Clean cleanup on exit
@@ -304,6 +396,10 @@ while true; do
     LOG_COUNTER=0
     load_config
     check_companion_apk
+    if [ "$LOG_FILE" != "/sdcard/hyper_charge.log" ] && [ -d "/sdcard/Android" ]; then
+      cat "$LOG_FILE" >> /sdcard/hyper_charge.log 2>/dev/null
+      LOG_FILE="/sdcard/hyper_charge.log"
+    fi
     if [ -f "$LOG_FILE" ]; then
       LOG_SIZE=$(wc -c < "$LOG_FILE" 2>/dev/null)
       [ -n "$LOG_SIZE" ] && [ "$LOG_SIZE" -gt "$MAX_LOG_SIZE" ] && \
@@ -314,16 +410,11 @@ while true; do
   # 1. Accurately detect charger connection (EXCLUDE battery presence nodes!)
   USB_ON=0
 
-  # Check charger/USB online nodes directly
-  for _N in \
-    /sys/class/power_supply/usb/online \
-    /sys/class/power_supply/ac/online \
-    /sys/class/power_supply/charger/online \
-    /sys/class/power_supply/main/online \
-    /sys/class/power_supply/mtk-master-charger/online \
-    /sys/class/power_supply/usb/present
-  do
-    if [ -f "$_N" ] && [ "$(cat "$_N" 2>/dev/null)" = "1" ]; then
+  # Check charger/USB online nodes directly (zero-fork read)
+  for _N in $EXISTING_ONLINE_NODES; do
+    _OV=""
+    IFS= read -r _OV < "$_N" 2>/dev/null
+    if [ "$_OV" = "1" ]; then
       USB_ON=1
       break
     fi
@@ -331,7 +422,7 @@ while true; do
 
   # Fallback to kernel battery status (ONLY 'Charging', NEVER 'Full' or 'Discharging')
   if [ "$USB_ON" = "0" ]; then
-    _BSTAT=$(cat /sys/class/power_supply/battery/status 2>/dev/null)
+    _BSTAT=$(read_node /sys/class/power_supply/battery/status)
     if [ "$_BSTAT" = "Charging" ] || [ "$_BSTAT" = "charging" ]; then
       USB_ON=1
     fi
@@ -347,9 +438,16 @@ while true; do
   # Sanity check: If current is actively discharging (negative), verify cable
   CUR_RAW=$(read_node_fb /sys/class/power_supply/battery/current_now /sys/class/power_supply/bms/current_now)
   if [ -n "$CUR_RAW" ] && [ "${CUR_RAW#-}" != "$CUR_RAW" ]; then
-    _USB_CHECK=$(cat /sys/class/power_supply/usb/online 2>/dev/null)
-    _AC_CHECK=$(cat /sys/class/power_supply/ac/online 2>/dev/null)
-    if [ "$_USB_CHECK" != "1" ] && [ "$_AC_CHECK" != "1" ]; then
+    _CABLE_ON=0
+    for _CN in $EXISTING_CABLE_NODES; do
+      _CV=""
+      IFS= read -r _CV < "$_CN" 2>/dev/null
+      if [ "$_CV" = "1" ]; then
+        _CABLE_ON=1
+        break
+      fi
+    done
+    if [ "$_CABLE_ON" = "0" ]; then
       USB_ON=0
     fi
   fi
@@ -367,6 +465,7 @@ while true; do
       TEMP_CUTOFF=0
       FULL_SINCE=0
       BYPASS_START=0
+      BYPASS_LIMIT_REACHED=0
       echo "$(date '+%H:%M:%S') - Cable disconnected: notification dismissed, entering sleep mode" >> "$LOG_FILE"
     fi
 
@@ -429,8 +528,8 @@ while true; do
       stop_charging
       TEMP_CUTOFF=1
       echo "$(date '+%H:%M:%S') - CRITICAL TEMP: ${TEMP_C}.${TEMP_DEC}°C! Charging stopped" >> "$LOG_FILE"
-      send_notification_update "INACTIVE" "$TEMP_C" "$CAP" "0" "" "0" "0"
     fi
+    send_notification_throttled "OVERHEAT" "$TEMP_C" "$CAP" "0" "" "0" "15"
     sleep 3
     continue
   elif [ "$TEMP_CUTOFF" = "1" ]; then
@@ -439,6 +538,7 @@ while true; do
       TEMP_CUTOFF=0
       echo "$(date '+%H:%M:%S') - Temperature restored to ${TEMP_C}.${TEMP_DEC}°C. Resuming charging" >> "$LOG_FILE"
     else
+      send_notification_throttled "OVERHEAT" "$TEMP_C" "$CAP" "0" "" "0" "15"
       sleep 3
       continue
     fi
@@ -458,7 +558,7 @@ while true; do
         CHARGING_STOPPED=1
         echo "$(date '+%H:%M:%S') - Full charge reached: charging safely stopped to preserve battery" >> "$LOG_FILE"
       fi
-      send_notification_update "FULL" "$TEMP_C" "$CAP" "0" "" "0" "0"
+      send_notification_throttled "FULL" "$TEMP_C" "$CAP" "0" "" "0" "30"
       sleep 3
       continue
     fi
@@ -480,8 +580,16 @@ while true; do
   # ----------------------------------------------------------------------------
   # Mode 3: Game Bypass Mode (MediaTek Hardware Suspend)
   # ----------------------------------------------------------------------------
-  if [ "$GAME_BYPASS_ENABLED" = "1" ] && [ "$CAP" -gt "$BYPASS_MIN_BATTERY" ] && is_screen_on && is_game_active; then
+  FG_PKG=""
+  IS_GAME_NOW=0
+  if [ "$GAME_BYPASS_ENABLED" = "1" ] && [ "$CAP" -gt "$BYPASS_MIN_BATTERY" ] && is_screen_on; then
     FG_PKG=$(get_foreground_pkg)
+    if is_pkg_game "$FG_PKG"; then
+      IS_GAME_NOW=1
+    fi
+  fi
+
+  if [ "$IS_GAME_NOW" = "1" ] && [ "$BYPASS_LIMIT_REACHED" = "0" ]; then
     FG_LABEL=$(get_app_label "$FG_PKG")
 
     if [ "$LAST_MODE" != "GAME" ]; then
@@ -492,18 +600,29 @@ while true; do
     fi
 
     BYPASS_ELAPSED=$((NOW - BYPASS_START))
-    BYPASS_MIN_LEFT=$(( (BYPASS_MAX_SECONDS - BYPASS_ELAPSED) / 60 ))
-    [ "$BYPASS_MIN_LEFT" -lt 0 ] && BYPASS_MIN_LEFT=0
-
-    send_notification_update "GAME" "$TEMP_C" "$CAP" "$CUR_MA" "$FG_LABEL" "$BYPASS_MIN_LEFT" "0"
-    sleep 1.5
-    continue
-  elif [ "$LAST_MODE" = "GAME" ]; then
-    echo "$(date '+%H:%M:%S') - Exiting Game Bypass. Restoring 67W charging" >> "$LOG_FILE"
-    start_charging
-    LAST_MODE="NORMAL"
-    LAST_TIER=""
-    sleep 1
+    if [ "$BYPASS_ELAPSED" -ge "$BYPASS_MAX_SECONDS" ]; then
+      echo "$(date '+%H:%M:%S') - Bypass limit (${BYPASS_MAX_SECONDS}s) reached. Restoring charging" >> "$LOG_FILE"
+      start_charging
+      LAST_MODE="NORMAL"
+      LAST_TIER=""
+      BYPASS_LIMIT_REACHED=1
+      sleep 1
+    else
+      BYPASS_MIN_LEFT=$(( (BYPASS_MAX_SECONDS - BYPASS_ELAPSED) / 60 ))
+      [ "$BYPASS_MIN_LEFT" -lt 0 ] && BYPASS_MIN_LEFT=0
+      send_notification_throttled "GAME" "$TEMP_C" "$CAP" "$CUR_MA" "$FG_LABEL" "$BYPASS_MIN_LEFT" "15"
+      sleep 2
+      continue
+    fi
+  else
+    [ "$IS_GAME_NOW" = "0" ] && BYPASS_LIMIT_REACHED=0
+    if [ "$LAST_MODE" = "GAME" ]; then
+      echo "$(date '+%H:%M:%S') - Exiting Game Bypass. Restoring 67W charging" >> "$LOG_FILE"
+      start_charging
+      LAST_MODE="NORMAL"
+      LAST_TIER=""
+      sleep 1
+    fi
   fi
 
   # ----------------------------------------------------------------------------
@@ -581,32 +700,14 @@ while true; do
     LAST_TIER="$TARGET_TIER"
     enable_mtk_fastcharge
   fi
-  write_node /sys/class/power_supply/battery/thermal_charge_level 0
-  write_node /sys/class/power_supply/battery/thermal_input_current_limit 0
-  write_node /sys/class/power_supply/battery/charge_control_limit 0
+  for _TN in $EXISTING_THERMAL_NODES; do
+    echo 0 > "$_TN" 2>/dev/null
+  done
   apply_current "$TARGET_CUR"
 
   # Send notification update (throttled to avoid IPC spam)
-  TIME_SINCE_BC=$((NOW - LAST_BROADCAST_TIME))
-  if [ "$LAST_TEMP_C" -gt 0 ]; then
-    if [ "$TEMP_C" -ge "$LAST_TEMP_C" ]; then
-      TEMP_DIFF=$((TEMP_C - LAST_TEMP_C))
-    else
-      TEMP_DIFF=$((LAST_TEMP_C - TEMP_C))
-    fi
-  else
-    TEMP_DIFF=99
-  fi
+  send_notification_throttled "NORMAL" "$TEMP_C" "$CAP" "$CUR_MA" "" "$TIME_REMAINING" "4"
 
-  if [ "$TIME_SINCE_BC" -ge 4 ] || [ "$CAP" != "$LAST_CAP" ] || [ "$TEMP_DIFF" -ge 1 ] || [ "$LAST_BROADCAST_MODE" != "NORMAL" ]; then
-    send_notification_update "NORMAL" "$TEMP_C" "$CAP" "$CUR_MA" "" "$TIME_REMAINING" "0"
-    LAST_CAP="$CAP"
-    LAST_TEMP_C="$TEMP_C"
-    LAST_CUR_MA="$CUR_MA"
-    LAST_BROADCAST_TIME="$NOW"
-    LAST_BROADCAST_MODE="NORMAL"
-  fi
-
-  # Steady fast-charging polling interval (1.2 seconds for real-time mi_thermald suppression)
-  sleep 1.2
+  # Steady fast-charging polling interval (1 second for real-time mi_thermald suppression)
+  sleep 1
 done
