@@ -79,20 +79,23 @@ load_config
 BATTERY_CAPACITY_MAH=5000
 
 # ------------------------------------------------------------------------------
-# 67W Xiaomi Turbo Current Profiles (uA) - High Output Viva Tuning
+# 67W Xiaomi Turbo Current Profiles (uA) - Battery-Side Charge Current
 # ------------------------------------------------------------------------------
-TURBO_CURRENT=6500000     # 6.5A Full 67W Turbo (< 41.0°C)
-HIGH_CURRENT=5800000      # 5.8A High Speed (41.0°C - 43.0°C)
-BALANCED_CURRENT=4800000  # 4.8A Balanced (43.0°C - 44.5°C)
-WARM_CURRENT=3800000      # 3.8A Warm (44.5°C - 46.0°C)
-COOLING_CURRENT=2600000   # 2.6A Cooling (46.0°C - 47.5°C)
-THROTTLE_CURRENT=1500000  # 1.5A Safety Cap (47.5°C - 48.4°C)
-TRICKLE_CURRENT=1200000   # 1.2A Trickle (>= 99%)
+TURBO_CURRENT=11500000    # 11.5A Full 67W Turbo (< 41.0°C)
+HIGH_CURRENT=8500000      # 8.5A High Speed (41.0°C - 42.9°C)
+BALANCED_CURRENT=6500000  # 6.5A Balanced (43.0°C - 44.4°C)
+WARM_CURRENT=4800000      # 4.8A Warm (44.5°C - 45.9°C)
+COOLING_CURRENT=3000000   # 3.0A Cooling (46.0°C - 47.4°C)
+THROTTLE_CURRENT=1500000  # 1.5A Safety Cap (47.5°C - 47.9°C)
 
-# Taper limits based on battery percentage
-CAP_85_CURRENT=5200000
-CAP_90_CURRENT=4200000
-CAP_95_CURRENT=2800000
+# Taper limits based on battery percentage (CC -> CV curve)
+CAP_0_49_CURRENT=11500000   # 0%  - 49%: 11.5A (67W Peak CC)
+CAP_50_69_CURRENT=9000000   # 50% - 69%: 9.0A  (Mid CC)
+CAP_70_79_CURRENT=7200000   # 70% - 79%: 7.2A  (Late CC)
+CAP_80_89_CURRENT=5500000   # 80% - 89%: 5.5A  (Early CV)
+CAP_90_94_CURRENT=4000000   # 90% - 94%: 4.0A  (Mid CV)
+CAP_95_98_CURRENT=2500000   # 95% - 98%: 2.5A  (Late CV)
+TRICKLE_CURRENT=1200000     # 99% - 100%: 1.2A (Saturation Trickle)
 
 # ------------------------------------------------------------------------------
 # State Variables
@@ -138,19 +141,15 @@ read_node() {
   echo "$_RN_VAL"
 }
 
-# Probe existing sysfs nodes once at startup to avoid repeated stat/write overhead
+# Probe existing battery-side current nodes only (never overwrite USB/AC input_current_limit)
 EXISTING_CURRENT_NODES=""
 for _N in \
   /sys/class/power_supply/battery/current_max \
   /sys/class/power_supply/battery/constant_charge_current_max \
   /sys/class/power_supply/battery/batt_tune_fast_charge_current \
-  /sys/class/power_supply/battery/batt_tune_input_charge_current \
   /sys/class/power_supply/main/current_max \
   /sys/class/power_supply/main/constant_charge_current_max \
-  /sys/class/power_supply/usb/current_max \
-  /sys/class/power_supply/ac/current_max \
   /sys/devices/platform/charger/fast_charge_current \
-  /sys/devices/platform/charger/input_current_limit \
   /sys/devices/platform/charger/constant_charge_current
 do
   [ -e "$_N" ] && EXISTING_CURRENT_NODES="$EXISTING_CURRENT_NODES $_N"
@@ -160,7 +159,8 @@ EXISTING_THERMAL_NODES=""
 for _N in \
   /sys/class/power_supply/battery/thermal_charge_level \
   /sys/class/power_supply/battery/thermal_input_current_limit \
-  /sys/class/power_supply/battery/charge_control_limit
+  /sys/class/power_supply/battery/charge_control_limit \
+  /sys/class/power_supply/battery/system_temp_level
 do
   [ -e "$_N" ] && EXISTING_THERMAL_NODES="$EXISTING_THERMAL_NODES $_N"
 done
@@ -507,7 +507,7 @@ while true; do
   CUR_RAW=$(read_node_fb /sys/class/power_supply/battery/current_now /sys/class/power_supply/bms/current_now)
   [ -z "$CUR_RAW" ] && CUR_RAW=0
   CUR_ABS=${CUR_RAW#-}
-  if [ "$CUR_ABS" -lt 10000 ] && [ "$CUR_ABS" -gt 0 ]; then
+  if [ "$CUR_ABS" -lt 20000 ] && [ "$CUR_ABS" -gt 0 ]; then
     CUR_ABS=$((CUR_ABS * 1000))
   fi
   CUR_MA=$((CUR_ABS / 1000))
@@ -683,16 +683,23 @@ while true; do
     *)        TARGET_CUR=$BALANCED_CURRENT ;;
   esac
 
-  # Battery percentage tapering
+  # Battery percentage tapering (CC -> CV curve)
   if [ "$CAP" -ge 99 ]; then
-    [ "$TARGET_CUR" -gt "$TRICKLE_CURRENT" ] && TARGET_CUR=$TRICKLE_CURRENT
+    PCT_CUR=$TRICKLE_CURRENT
   elif [ "$CAP" -ge 95 ]; then
-    [ "$TARGET_CUR" -gt "$CAP_95_CURRENT" ] && TARGET_CUR=$CAP_95_CURRENT
+    PCT_CUR=$CAP_95_98_CURRENT
   elif [ "$CAP" -ge 90 ]; then
-    [ "$TARGET_CUR" -gt "$CAP_90_CURRENT" ] && TARGET_CUR=$CAP_90_CURRENT
-  elif [ "$CAP" -ge 85 ]; then
-    [ "$TARGET_CUR" -gt "$CAP_85_CURRENT" ] && TARGET_CUR=$CAP_85_CURRENT
+    PCT_CUR=$CAP_90_94_CURRENT
+  elif [ "$CAP" -ge 80 ]; then
+    PCT_CUR=$CAP_80_89_CURRENT
+  elif [ "$CAP" -ge 70 ]; then
+    PCT_CUR=$CAP_70_79_CURRENT
+  elif [ "$CAP" -ge 50 ]; then
+    PCT_CUR=$CAP_50_69_CURRENT
+  else
+    PCT_CUR=$CAP_0_49_CURRENT
   fi
+  [ "$TARGET_CUR" -gt "$PCT_CUR" ] && TARGET_CUR=$PCT_CUR
 
   # Apply parameters: log tier switch + continuous enforcement against mi_thermald
   if [ "$TARGET_TIER" != "$LAST_TIER" ]; then

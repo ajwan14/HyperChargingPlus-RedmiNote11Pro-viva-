@@ -2,6 +2,27 @@
 
 ---
 
+## Hyper Charging+ v2.1.3-viva (Redmi Note 11 Pro 4G Edition)
+
+Perbaikan kecepatan pengisian 67W Turbo Charge & penyempurnaan kurva arus berdasarkan persentase baterai.
+
+### Perbaikan Utama:
+- **Fix Penyebab Cas Lambat**:
+  - Menghapus node input charger (`usb/current_max`, `ac/current_max`, `input_current_limit`, `batt_tune_input_charge_current`) dari `apply_current()` agar negosiasi 67W Mi Turbo Charge / Charge Pump tidak ter-reset atau terkena failsafe driver PMIC.
+  - Menambahkan `system_temp_level` ke daftar pembersihan thermal per-loop agar `mi_thermald` tidak membatasi arus secara diam-diam.
+  - Memperbaiki batas deteksi satuan `current_now` (`< 20000`) untuk pembacaan arus > 10A.
+- **Kurva Persentase Baterai & Termal 67W Baru (Battery-Side)**:
+  - **0% – 49%**: maks **11.5A** (67W Peak CC)
+  - **50% – 69%**: maks **9.0A** (Mid CC)
+  - **70% – 79%**: maks **7.2A** (Late CC)
+  - **80% – 89%**: maks **5.5A** (Early CV)
+  - **90% – 94%**: maks **4.0A** (Mid CV)
+  - **95% – 98%**: maks **2.5A** (Late CV)
+  - **99% – 100%**: maks **1.2A** (Trickle)
+  - Thermal Ladder disesuaikan (`<41°C` 11.5A, `41–43°C` 8.5A, `43–44.5°C` 6.5A, `44.5–46°C` 4.8A, `46–47.5°C` 3.0A, `47.5–48°C` 1.5A).
+
+---
+
 ## Hyper Charging+ v2.1.2-viva (Redmi Note 11 Pro 4G Edition)
 
 Pembaruan stabilitas, efisiensi CPU/IPC (zero-fork optimization), keamanan komponen APK, dan penyempurnaan UX notifikasi.
