@@ -25,10 +25,13 @@ done
 # Initialize log
 echo "$(date '+%Y-%m-%d %H:%M:%S') - Hyper Charging+ viva initialized" > "$LOG_FILE"
 
-# Guarantee companion APK permissions (handles recovery/TWRP flash)
+# Guarantee companion APK version & permissions (handles recovery/TWRP flash)
 sleep 2
-if ! pm path com.hypercharge.service >/dev/null 2>&1; then
-  pm install -r -g "$MODDIR/system/app/HyperChargingService/HyperChargeService.apk" 2>/dev/null
+EXPECTED_VC=$(grep -E '^versionCode=' "$MODDIR/module.prop" 2>/dev/null | cut -d= -f2 | tr -d ' \r\n')
+[ -z "$EXPECTED_VC" ] && EXPECTED_VC=25
+INSTALLED_VC=$(dumpsys package com.hypercharge.service 2>/dev/null | grep -m1 'versionCode=' | sed -n 's/.*versionCode=\([0-9]*\).*/\1/p')
+if [ "$INSTALLED_VC" != "$EXPECTED_VC" ]; then
+  pm install -r -g "$MODDIR/system/app/HyperChargingService/HyperChargeService.apk" >/dev/null 2>&1
 fi
 pm grant com.hypercharge.service android.permission.POST_NOTIFICATIONS 2>/dev/null
 pm grant com.hypercharge.service android.permission.FOREGROUND_SERVICE 2>/dev/null
@@ -230,7 +233,6 @@ apply_current() {
 
 stop_charging() {
   write_node /sys/class/power_supply/battery/input_suspend 1
-  write_node /sys/class/power_supply/usb/input_suspend 1
   write_node /sys/class/power_supply/main/input_suspend 1
   write_node /sys/class/power_supply/battery/charging_enabled 0
   if [ -f /proc/mtk_battery_cmd/current_cmd ]; then
@@ -248,7 +250,6 @@ start_charging() {
     echo 0 0 > /proc/mtk_battery_cmd/current_cmd 2>/dev/null
   fi
   enable_mtk_fastcharge
-  dumpsys battery reset >/dev/null 2>&1
 }
 
 # ------------------------------------------------------------------------------
@@ -264,6 +265,7 @@ check_companion_apk() {
 check_companion_apk
 
 start_notification_service() {
+  [ "$HAS_APK" = "1" ] || return 0
   am start-foreground-service --user 0 \
     -n com.hypercharge.service/.ChargeNotificationService \
     --es mode "NORMAL" \
@@ -274,9 +276,7 @@ start_notification_service() {
 }
 
 stop_notification_service() {
-  am start-foreground-service --user 0 \
-    -n com.hypercharge.service/.ChargeNotificationService \
-    --es mode "DISCONNECTED" >/dev/null 2>&1
+  [ "$HAS_APK" = "1" ] || { NOTIF_ACTIVE=0; LAST_BROADCAST_MODE="DISCONNECTED"; return 0; }
   am stopservice --user 0 -n com.hypercharge.service/.ChargeNotificationService >/dev/null 2>&1
   am stopservice --user 0 -n com.hypercharge.service/.NotificationService >/dev/null 2>&1
   NOTIF_ACTIVE=0
@@ -284,6 +284,7 @@ stop_notification_service() {
 }
 
 send_notification_update() {
+  [ "$HAS_APK" = "1" ] || return 0
   _MODE="$1"
   _TEMP_C="$2"
   _BAT="$3"
@@ -339,7 +340,7 @@ is_screen_on() {
 
 get_foreground_pkg() {
   # Priority 1: dumpsys activity (fastest & ignores volume sliders/overlays)
-  _PKG=$(dumpsys activity activities 2>/dev/null | grep -m1 "topResumedActivity" | grep -oE '[a-z][a-zA-Z0-9_]*(\.[a-zA-Z0-9_]+)+/' | cut -d/ -f1)
+  _PKG=$(dumpsys activity activities 2>/dev/null | grep -m1 -E "topResumedActivity|mResumedActivity" | grep -oE '[a-z][a-zA-Z0-9_]*(\.[a-zA-Z0-9_]+)+/' | cut -d/ -f1)
   # Priority 2: dumpsys window mCurrentFocus
   if [ -z "$_PKG" ]; then
     _PKG=$(dumpsys window 2>/dev/null | grep -m1 "mCurrentFocus" | grep -oE '[a-z][a-zA-Z0-9_]*(\.[a-zA-Z0-9_]+)+/' | cut -d/ -f1)
@@ -407,10 +408,10 @@ while true; do
     fi
   fi
 
-  # 1. Accurately detect charger connection (EXCLUDE battery presence nodes!)
+  # 1. Accurately detect power source: DISCONNECTED | USB_PC | AC_CHARGER
+  POWER_SOURCE="DISCONNECTED"
   USB_ON=0
 
-  # Check charger/USB online nodes directly (zero-fork read)
   for _N in $EXISTING_ONLINE_NODES; do
     _OV=""
     IFS= read -r _OV < "$_N" 2>/dev/null
@@ -420,7 +421,6 @@ while true; do
     fi
   done
 
-  # Fallback to kernel battery status (ONLY 'Charging', NEVER 'Full' or 'Discharging')
   if [ "$USB_ON" = "0" ]; then
     _BSTAT=$(read_node /sys/class/power_supply/battery/status)
     if [ "$_BSTAT" = "Charging" ] || [ "$_BSTAT" = "charging" ]; then
@@ -428,37 +428,68 @@ while true; do
     fi
   fi
 
-  # Fallback to Android power service (only if explicitly powered)
+  _DUMPSYS_BAT=""
   if [ "$USB_ON" = "0" ]; then
-    if dumpsys battery 2>/dev/null | grep -qiE 'AC powered: true|USB powered: true|Wireless powered: true'; then
+    _DUMPSYS_BAT=$(dumpsys battery 2>/dev/null)
+    if echo "$_DUMPSYS_BAT" | grep -qiE 'AC powered: true|USB powered: true|Wireless powered: true'; then
       USB_ON=1
     fi
   fi
 
   # Sanity check: If current is actively discharging (negative), verify cable
-  CUR_RAW=$(read_node_fb /sys/class/power_supply/battery/current_now /sys/class/power_supply/bms/current_now)
-  if [ -n "$CUR_RAW" ] && [ "${CUR_RAW#-}" != "$CUR_RAW" ]; then
-    _CABLE_ON=0
-    for _CN in $EXISTING_CABLE_NODES; do
-      _CV=""
-      IFS= read -r _CV < "$_CN" 2>/dev/null
-      if [ "$_CV" = "1" ]; then
-        _CABLE_ON=1
-        break
-      fi
-    done
-    if [ "$_CABLE_ON" = "0" ]; then
-      USB_ON=0
+  if [ "$USB_ON" = "1" ]; then
+    CUR_RAW=$(read_node_fb /sys/class/power_supply/battery/current_now /sys/class/power_supply/bms/current_now)
+    if [ -n "$CUR_RAW" ] && [ "${CUR_RAW#-}" != "$CUR_RAW" ]; then
+      _CABLE_ON=0
+      for _CN in $EXISTING_CABLE_NODES; do
+        _CV=""
+        IFS= read -r _CV < "$_CN" 2>/dev/null
+        if [ "$_CV" = "1" ]; then
+          _CABLE_ON=1
+          break
+        fi
+      done
+      [ "$_CABLE_ON" = "0" ] && USB_ON=0
+    fi
+  fi
+
+  if [ "$USB_ON" = "1" ]; then
+    _AC_ON=$(read_node /sys/class/power_supply/ac/online)
+    _USB_TYPE=$(read_node_fb /sys/class/power_supply/usb/real_type /sys/class/power_supply/usb/type)
+    if [ "$_AC_ON" = "1" ]; then
+      POWER_SOURCE="AC_CHARGER"
+    else
+      case "$_USB_TYPE" in
+        *DCP*|*PD*|*HVDCP*|*PPS*|*PE*|*MI_TURBO*|*FAST*|*APPLE*|*AFC*|*QC*)
+          POWER_SOURCE="AC_CHARGER"
+          ;;
+        USB|USB_CDP|SDP|CDP)
+          POWER_SOURCE="USB_PC"
+          ;;
+        *)
+          if [ "$LAST_MODE" = "GAME" ] || [ "$CHARGING_STOPPED" = "1" ] || [ "$TEMP_CUTOFF" = "1" ]; then
+            POWER_SOURCE="AC_CHARGER"
+          else
+            [ -z "$_DUMPSYS_BAT" ] && _DUMPSYS_BAT=$(dumpsys battery 2>/dev/null)
+            if echo "$_DUMPSYS_BAT" | grep -qiE 'AC powered: true|Wireless powered: true'; then
+              POWER_SOURCE="AC_CHARGER"
+            elif echo "$_DUMPSYS_BAT" | grep -qi 'USB powered: true'; then
+              POWER_SOURCE="USB_PC"
+            else
+              POWER_SOURCE="AC_CHARGER"
+            fi
+          fi
+          ;;
+      esac
     fi
   fi
 
   # ----------------------------------------------------------------------------
   # UNPLUGGED STATE: Immediate Dismissal & Deep Sleep
   # ----------------------------------------------------------------------------
-  if [ "$USB_ON" = "0" ]; then
+  if [ "$POWER_SOURCE" = "DISCONNECTED" ]; then
     if [ "$NOTIF_ACTIVE" = "1" ] || [ "$LAST_MODE" != "DISCONNECTED" ]; then
       stop_notification_service
-      dumpsys battery reset >/dev/null 2>&1
       LAST_MODE="DISCONNECTED"
       LAST_TIER=""
       CHARGING_STOPPED=0
@@ -475,12 +506,50 @@ while true; do
   fi
 
   # ----------------------------------------------------------------------------
-  # PLUGGED IN STATE: Active Fast Charging & Monitoring
+  # USB PC STATE: Passive Mode (Keep ADB / Mirroring / Audio 100% Stable)
   # ----------------------------------------------------------------------------
-  if [ "$LAST_MODE" = "DISCONNECTED" ]; then
-    echo "$(date '+%H:%M:%S') - Charger connected (67W Viva Engine)" >> "$LOG_FILE"
+  if [ "$POWER_SOURCE" = "USB_PC" ]; then
+    if [ "$LAST_MODE" != "USB_PC" ]; then
+      if [ "$LAST_MODE" = "GAME" ] || [ "$CHARGING_STOPPED" = "1" ] || [ "$TEMP_CUTOFF" = "1" ]; then
+        write_node /sys/class/power_supply/battery/input_suspend 0
+        write_node /sys/class/power_supply/usb/input_suspend 0
+        write_node /sys/class/power_supply/main/input_suspend 0
+        write_node /sys/class/power_supply/battery/charging_enabled 1
+      fi
+      LAST_MODE="USB_PC"
+      LAST_TIER=""
+      CHARGING_STOPPED=0
+      TEMP_CUTOFF=0
+      FULL_SINCE=0
+      BYPASS_START=0
+      BYPASS_LIMIT_REACHED=0
+      echo "$(date '+%H:%M:%S') - USB PC connected (ADB/Data mode: charging engine paused)" >> "$LOG_FILE"
+    fi
+
+    TEMP_RAW=$(read_node_fb /sys/class/power_supply/battery/temp /sys/class/power_supply/bms/temp)
+    [ -z "$TEMP_RAW" ] && TEMP_RAW=300
+    if [ "$TEMP_RAW" -gt 10000 ]; then
+      TEMP_TENTHS=$((TEMP_RAW / 100))
+    elif [ "$TEMP_RAW" -lt 100 ]; then
+      TEMP_TENTHS=$((TEMP_RAW * 10))
+    else
+      TEMP_TENTHS="$TEMP_RAW"
+    fi
+    TEMP_C=$((TEMP_TENTHS / 10))
+    CAP=$(read_node_fb /sys/class/power_supply/battery/capacity /sys/class/power_supply/bms/capacity)
+    [ -z "$CAP" ] && CAP=50
+
+    send_notification_throttled "USB" "$TEMP_C" "$CAP" "0" "" "0" "15"
+    sleep 5
+    continue
+  fi
+
+  # ----------------------------------------------------------------------------
+  # PLUGGED IN STATE (AC_CHARGER): Active Fast Charging & Monitoring
+  # ----------------------------------------------------------------------------
+  if [ "$LAST_MODE" = "DISCONNECTED" ] || [ "$LAST_MODE" = "USB_PC" ]; then
+    echo "$(date '+%H:%M:%S') - AC Charger connected (67W Viva Engine)" >> "$LOG_FILE"
     start_charging
-    start_notification_service
     LAST_MODE="NORMAL"
     LAST_BROADCAST_TIME=0
   fi
@@ -571,6 +640,7 @@ while true; do
         CHARGING_STOPPED=0
         echo "$(date '+%H:%M:%S') - Battery dropped to ${CAP}% (<= ${RECHARGE_THRESHOLD}%). Resuming charge" >> "$LOG_FILE"
       else
+        send_notification_throttled "FULL" "$TEMP_C" "$CAP" "0" "" "0" "30"
         sleep 3
         continue
       fi

@@ -2,6 +2,22 @@
 
 ---
 
+## Hyper Charging+ v2.1.4-viva (Redmi Note 11 Pro 4G Edition)
+
+Isolasi mode USB PC (ADB / Mirroring / Audio) dari charger 67W serta perbaikan crash pop-up Companion APK.
+
+### Perbaikan Utama:
+- **Isolasi USB PC / ADB (`service.sh`)**:
+  - Membedakan sumber daya `AC_CHARGER` (Wall Charger / PD / Mi Turbo) vs `USB_PC` (SDP / CDP melalui `ac/online`, `usb/real_type`, `usb/type`, dan `dumpsys battery`).
+  - Saat terhubung ke PC (`USB_PC`), mesin 67W, penulisan `sysfs` arus tinggi, dan `input_suspend` dinonaktifkan sepenuhnya agar koneksi ADB, mirroring, dan audio ke PC tetap stabil tanpa putus-nyambung.
+  - Menampilkan notifikasi pasif `"USB Connected — ADB / Data"` dengan polling ringan 5 detik.
+- **Fix Pop-Up "Hyper Charging+ keeps stopping" (`ChargeNotificationService.java` & `service.sh`)**:
+  - Menghapus `am start-foreground-service --es mode "DISCONNECTED"` pada `stop_notification_service()` dan menggantinya langsung dengan `am stopservice`.
+  - Menjamin `startForeground()` selalu dipanggil sebelum `stopSelf()` pada setiap perintah stop/disconnect agar tidak memicu `ForegroundServiceDidNotStartInTimeException`.
+  - Menambahkan flag `Context.RECEIVER_EXPORTED` untuk registrasi `BroadcastReceiver` di Android 13/14+.
+
+---
+
 ## Hyper Charging+ v2.1.3-viva (Redmi Note 11 Pro 4G Edition)
 
 Perbaikan kecepatan pengisian 67W Turbo Charge & penyempurnaan kurva arus berdasarkan persentase baterai.

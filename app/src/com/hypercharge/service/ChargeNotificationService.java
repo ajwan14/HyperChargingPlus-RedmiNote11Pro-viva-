@@ -33,13 +33,18 @@ public class ChargeNotificationService extends Service {
         createNotificationChannel();
         try {
             IntentFilter filter = new IntentFilter(Intent.ACTION_POWER_DISCONNECTED);
-            registerReceiver(powerReceiver, filter);
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(powerReceiver, filter, Context.RECEIVER_EXPORTED);
+            } else {
+                registerReceiver(powerReceiver, filter);
+            }
         } catch (Exception ignored) {}
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent == null) {
+            ensureForegroundBeforeStop();
             stopForegroundService();
             return START_NOT_STICKY;
         }
@@ -49,8 +54,9 @@ public class ChargeNotificationService extends Service {
             mode = "NORMAL";
         }
 
-        // When disconnected or inactive, immediately drop notification and terminate service
+        // When disconnected or inactive, satisfy startForeground contract first, then drop notification
         if ("INACTIVE".equalsIgnoreCase(mode) || "STOP".equalsIgnoreCase(mode) || "DISCONNECTED".equalsIgnoreCase(mode)) {
+            ensureForegroundBeforeStop();
             stopForegroundService();
             return START_NOT_STICKY;
         }
@@ -69,6 +75,14 @@ public class ChargeNotificationService extends Service {
         } catch (Exception ignored) {}
 
         return START_NOT_STICKY;
+    }
+
+    private void ensureForegroundBeforeStop() {
+        try {
+            createNotificationChannel();
+            Notification n = buildNotification("STOPPING", 0, 0, 0, null, 0, 0);
+            startForeground(NOTIFICATION_ID, n);
+        } catch (Exception ignored) {}
     }
 
     private void stopForegroundService() {
@@ -110,10 +124,16 @@ public class ChargeNotificationService extends Service {
         boolean isGame = "GAME".equalsIgnoreCase(mode);
         boolean isFull = "FULL".equalsIgnoreCase(mode);
         boolean isOverheat = "OVERHEAT".equalsIgnoreCase(mode);
+        boolean isUsb = "USB".equalsIgnoreCase(mode);
+        boolean isStopping = "STOPPING".equalsIgnoreCase(mode);
         boolean isSwitchGame = "SWITCHING_GAME".equalsIgnoreCase(mode);
         boolean isSwitchNormal = "SWITCHING_NORMAL".equalsIgnoreCase(mode);
 
-        if (isGame) {
+        if (isStopping) {
+            title = "Hyper Charging+";
+            subTitle = "Hyper Charging+";
+            contentText = "Updating status...";
+        } else if (isGame) {
             title = "Bypass Active" + (appName != null && !appName.isEmpty() ? " — " + appName : "");
             subTitle = "Hyper Charging+🎮";
             String timeStr = formatDuration(remaining);
@@ -126,6 +146,10 @@ public class ChargeNotificationService extends Service {
             title = "Charging Paused — High Temp";
             subTitle = "Hyper Charging+🌡️";
             contentText = battery + "%  •  " + temp + "°C  •  Cooling down";
+        } else if (isUsb) {
+            title = "USB Connected — ADB / Data";
+            subTitle = "Hyper Charging+🔌";
+            contentText = battery + "%  •  " + temp + "°C  •  PC Mode";
         } else if (isSwitchGame) {
             title = "Activating Bypass Charging⚡";
             subTitle = "Hyper Charging+⚡";
